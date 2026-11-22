@@ -51,7 +51,7 @@ curl -fsSL https://raw.githubusercontent.com/rivia7/gpu-check/v1.4.2/gpu_check.p
 1. **用中转站**（推荐，见下面「自建中转」一节）。在 GPU 服务器上：
 
    ```bash
-   curl -fsSL http://<中转站>/gpu/run.sh | sudo bash
+   curl -fsSL http://<中转站>:8080/gpu/run.sh | sudo bash
    ```
 
 2. **ssh 管道**：在能上网的机器上下载一次，再通过 ssh 管道执行。目标机不需要外网，也不会留下文件：
@@ -234,19 +234,23 @@ scp -r relay/ <中转服务器>:/opt/gpu-relay
 ssh <中转服务器>
 cd /opt/gpu-relay
 cat > .env <<'EOF'
-PUBLIC_BASE=http://<中转服务器公网 IP 或域名>/gpu
+PUBLIC_BASE=http://<中转服务器公网 IP 或域名>:8080/gpu
 NGINX_IMAGE=nginx:1.27-alpine   # Docker Hub 拉不到时换成镜像站，如 mirror.ccs.tencentyun.com/library/nginx:1.27-alpine
 EOF
 docker compose up -d
-curl http://127.0.0.1/gpu/      # 使用说明、可用版本、最近同步时间
+curl http://127.0.0.1:8080/gpu/   # 使用说明、可用版本、最近同步时间
 ```
 
-云服务器还要在控制台的防火墙/安全组里放行 TCP 80。部署后，GPU 服务器上这样运行：
+中转站默认监听 8080 端口，不占用 80 / 443；云服务器还要在控制台的防火墙/安全组里放行 TCP 8080。
+要换端口，在 `.env` 里加 `LISTEN=<端口>`，`PUBLIC_BASE` 也改成同一端口，然后执行 `docker compose down -v && docker compose up -d`。
+`-v` 会清掉已同步的数据，让各版本目录里的 `run.sh` 换成新地址重新生成（不清的话，已有版本的 `run.sh` 还指向原端口）。
+
+部署后，GPU 服务器上这样运行：
 
 ```bash
-curl -fsSL http://<中转站>/gpu/run.sh | sudo bash                        # 最新版（main）
-curl -fsSL http://<中转站>/gpu/run.sh | sudo bash -s -- --expect any      # 带参数
-curl -fsSL http://<中转站>/gpu/v1.4.2/run.sh | sudo bash                 # 指定版本
+curl -fsSL http://<中转站>:8080/gpu/run.sh | sudo bash                   # 最新版（main）
+curl -fsSL http://<中转站>:8080/gpu/run.sh | sudo bash -s -- --expect any # 带参数
+curl -fsSL http://<中转站>:8080/gpu/v1.4.2/run.sh | sudo bash            # 指定版本
 ```
 
 中转站走 HTTP 明文。链路不可信时，可以拿 `<版本>/SHA256SUMS` 里 `gpu_check.py` 的哈希与 GitHub 上的文件比对。

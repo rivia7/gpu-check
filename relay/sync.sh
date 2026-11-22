@@ -3,7 +3,7 @@
 # 走 codeload.github.com（源码 tar 包）和 api.github.com（标签列表），不依赖常被墙的 raw.githubusercontent.com。
 #
 # 环境变量：
-#   PUBLIC_BASE  中转站对外地址（必填），如 http://1.2.3.4/gpu；会写进 run.sh，作为默认下载源
+#   PUBLIC_BASE  中转站对外地址（必填），如 http://1.2.3.4:8080/gpu；会写进 run.sh，作为默认下载源
 #   REPO         GitHub 仓库，默认 rivia7/gpu-check
 #   INTERVAL     同步间隔（秒），默认 600
 #   OUT          输出目录，默认 /data

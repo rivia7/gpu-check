@@ -1,7 +1,7 @@
 /*
  * 离线测试用：模拟 libnvidia-ml（NVML）和 libcuda 的最小实现。
  * 从环境变量 MOCK_NV_CONF 指定的文件读取 GPU 列表，每行一张卡，字段以 | 分隔：
- *   bdf|devid_vendor|subsys|name|mem_mib|cores|buswidth|maxw|maxsm|maxmem|cc|links_total|links_active|serial|uuid|remote_bdfs(逗号分隔)
+ *   bdf|devid_vendor|subsys|name|mem_mib|cores|buswidth|maxw|maxsm|maxmem|cc|links_total|links_active|serial|uuid|remote_bdfs(逗号分隔)|p2p_status
  * 编译：cc -shared -fPIC -o libmocknv.dylib mocknv.c
  */
 #include <stdio.h>
@@ -26,6 +26,7 @@ typedef struct {
     char serial[32], uuid[96];
     char remote[18][32];
     int nremote;
+    int p2p;                                          /* 与其它 GPU 之间的 P2P 状态（nvmlGpuP2PStatus_t），0=可用 */
 } gpu_t;
 
 static gpu_t gpus[16];
@@ -79,6 +80,7 @@ static void load(void) {
             strncpy(g->remote[g->nremote++], r, 31);
             r = c ? c + 1 : NULL;
         }
+        g->p2p = nf > 16 ? atoi(fld[16]) : 0;
         ngpus++;
     }
     fclose(f);
@@ -157,6 +159,12 @@ int nvmlDeviceGetNvLinkRemotePciInfo_v2(void *h, unsigned int link, nvmlPciInfo_
     gpu_t *g = h;
     if ((int)link >= g->nremote) return 3;
     fill_pci(p, g->remote[link], 0, 0);
+    return 0;
+}
+int nvmlDeviceGetP2PStatus(void *h1, void *h2, int cap, int *status) {
+    int a = ((gpu_t *)h1)->p2p, b = ((gpu_t *)h2)->p2p;
+    (void)cap;
+    *status = a > b ? a : b;
     return 0;
 }
 

@@ -23,7 +23,13 @@
                  含只接了 x8 的 25G 网卡、RAID 虚拟盘、BMC 的 USB 网口）
   unknownid      驱动名同上，但设备 ID 型号库和 pci.ids 都不认识（虚构的 0x2bfe）
   cmp170hx       8 张 CMP 170HX 矿卡（GA100 核心，常被冒充成 A100）
-注意：H20/H800 的功耗、SM 数等数值只是测试占位，不代表真实规格。
+  以下场景都是 8 张 H100 PCIe，用来测试 GPU 之间的 P2P 是否经过 CPU（PCIe 层级是模拟的，不是取自真实机器）：
+  pciesw          每 4 张在一个 PCIe Switch 下，没开 ACS 重定向（只开了不影响 P2P 的 Source Validation）、没启用 IOMMU
+  pciesw-acs      同上，但 Switch 端口开着 ACS 重定向，IOMMU 开着地址转换（Linux 启用 IOMMU 后常见的状态）
+  pciesw-cascade  8 张在同一个根端口下，两级 Switch，只有上一级的端口开着 ACS 重定向
+  pciesw-noroot   开着 ACS 重定向，但配置空间只能读到前 64 字节（普通用户，或没有特权的容器），所以查不出来
+  pciesw-cns      同 pciesw，但驱动不认可这个平台，P2P 状态报告 CNS
+注意：H20/H800 的功耗、SM 数等数值只是测试占位，不代表真实规格；各场景的 P2P 状态也都是假设的。
 """
 import os
 import shutil
@@ -54,7 +60,7 @@ SPEC = {
     'rtx4090': dict(devid=0x2684, subsys=0x167c, name='NVIDIA GeForce RTX 4090', mem=24564, cores=128 * 128, bus=384,
                     maxw=600, maxsm=3225, maxmem=10501, links=0, pn='2684-301-A1', board_pn='N/A',
                     inforom='G002.0000.00.03', arch='Ada Lovelace', cc='8.9', brand='GeForce', gen=4, ecc='Disabled',
-                    vbios='95.02.3C.C0.5A', util=0),
+                    vbios='95.02.3C.C0.5A', util=0, p2p=1),
 }
 SPEC['rtx4090d'] = dict(SPEC['rtx4090'], devid=0x2685, subsys=0x16f3, name='NVIDIA GeForce RTX 4090 D',
                         cores=114 * 128, pn='2685-301-A1')
@@ -69,9 +75,11 @@ SPEC['cmp170hx'] = dict(devid=0x20c2, subsys=0x1590, name='NVIDIA CMP 170HX', me
                         maxw=250, maxsm=1410, maxmem=1458, links=0, pn='20C2-893-A1', board_pn='N/A',
                         inforom='G506.0230.00.01', arch='Ampere', cc='8.0', gen=4, ecc='Disabled', util=0)
 # 各场景：真实硬件用哪份规格；nvidia-smi 被篡改的场景另指定 nvidia-smi 显示的规格
-HW_OF = {'h20-fake': 'h20', 'rtx4090d-fake': 'rtx4090d'}
+HW_OF = {'h20-fake': 'h20', 'rtx4090d-fake': 'rtx4090d', 'pciesw': 'h100pcie', 'pciesw-acs': 'h100pcie',
+         'pciesw-cascade': 'h100pcie', 'pciesw-noroot': 'h100pcie', 'pciesw-cns': 'h100pcie'}
 SMI_OF = {'h20-fake': 'h100', 'rtx4090d-fake': 'rtx4090'}
-DEFAULTS = dict(arch='Hopper', cc='9.0', brand='NVIDIA', gen=5, ecc='Enabled', vbios='96.00.99.00.01', util=97)
+# p2p：NVML 报告的 P2P 状态，0=可用 1=CNS（芯片组不支持）
+DEFAULTS = dict(arch='Hopper', cc='9.0', brand='NVIDIA', gen=5, ecc='Enabled', vbios='96.00.99.00.01', util=97, p2p=0)
 LINK = {4: '16.0 GT/s PCIe', 5: '32.0 GT/s PCIe'}
 
 
@@ -92,8 +100,12 @@ def ln(path, target):
 
 
 def pci_dev(root, bdf, vendor, device, cls, svendor, sdevice, numa, speed, width, maxspeed, maxwidth,
-            driver=None, vpd=None):
+            driver=None, vpd=None, up=None):
     base = '%s/sys/bus/pci/devices/%s' % (root, bdf)
+    if up:      # 真实系统里这里是软链接，指向 /sys/devices 下按 PCIe 层级嵌套的目录；up 是从根总线到上级端口的各级目录名
+        real = '/'.join([root, 'sys/devices'] + up + [bdf])
+        os.makedirs(real, exist_ok=True)
+        ln(base, os.path.relpath(real, os.path.dirname(base)))
     for k, v in (('vendor', '0x%04x' % vendor), ('device', '0x%04x' % device), ('class', '0x%06x' % cls),
                  ('subsystem_vendor', '0x%04x' % svendor), ('subsystem_device', '0x%04x' % sdevice),
                  ('numa_node', str(numa)), ('current_link_speed', speed), ('current_link_width', str(width)),
@@ -104,11 +116,70 @@ def pci_dev(root, bdf, vendor, device, cls, svendor, sdevice, numa, speed, width
     struct.pack_into('<HH', cfg, 0x2c, svendor, sdevice)
     wr(base + '/config', bytes(cfg))
     if driver:
-        os.makedirs('%s/sys/bus/pci/drivers/%s' % (root, driver), exist_ok=True)
-        ln(base + '/driver', '../../drivers/' + driver)
+        drv = '%s/sys/bus/pci/drivers/%s' % (root, driver)
+        os.makedirs(drv, exist_ok=True)
+        ln(base + '/driver', os.path.relpath(os.path.realpath(drv), os.path.realpath(base)))
     if vpd:
         wr(base + '/vpd', vpd)
     return base
+
+
+def pcie_port(root, bdf, up, acs=None, readable=True):
+    """PCIe 端口（根端口、Switch 的上行口和下行口）。acs：ACS 控制寄存器的值，None 表示端口没有 ACS 功能；
+    readable=False：配置空间只能读到前 64 字节，和真实系统里的普通用户一样"""
+    base = pci_dev(root, bdf, 0x1000, 0xc030, 0x060400, 0x1000, 0xa064, -1, '32.0 GT/s PCIe', 16, '32.0 GT/s PCIe', 16,
+                   driver='pcieport', up=up)
+    with open(base + '/config', 'rb') as f:
+        cfg = bytearray(f.read()) + bytearray(4096 - 64)
+    # 扩展能力链表：0x100 AER → 0x148 Secondary PCIe → 0x1c0 ACS（低 16 位是能力 ID，高 12 位是下一项的位置，0 表示结束）
+    struct.pack_into('<I', cfg, 0x100, 0x148 << 20 | 2 << 16 | 0x0001)
+    struct.pack_into('<I', cfg, 0x148, (0 if acs is None else 0x1c0) << 20 | 1 << 16 | 0x0019)
+    if acs is not None:
+        struct.pack_into('<IHH', cfg, 0x1c0, 1 << 16 | 0x000d, 0x001f, acs)
+    wr(base + '/config', bytes(cfg) if readable else bytes(cfg[:64]))
+
+
+def gpu_tree(root, scenario):
+    """建 PCIe 层级，返回 [每张 GPU 的上级目录]。只有测试 P2P 路径的场景需要，其余场景返回空的上级（退回用 topo -m 判断）"""
+    if scenario == 'h100pcie':          # 每张卡直连 CPU：各占一个根端口，没有 PCIe Switch
+        ups = []
+        for bdf in GPU_BDFS:
+            rb = '%02x' % (int(bdf.split(':')[1], 16) - 1)
+            pcie_port(root, '0000:%s:01.0' % rb, ['pci0000:' + rb], acs=0x1d)     # 根端口的 ACS 与此无关，不应影响结论
+            ups.append(['pci0000:' + rb, '0000:%s:01.0' % rb])
+        return ups
+    if not scenario.startswith('pciesw'):
+        return [None] * len(GPU_BDFS)
+    readable = scenario != 'pciesw-noroot'
+    # ACS 控制寄存器：0x1d = SrcValid+ ReqRedir+ CmpltRedir+ UpstreamFwd+，Linux 启用 IOMMU 时就设成这样；0x01 = 只开 SrcValid
+    redir = scenario in ('pciesw-acs', 'pciesw-noroot')
+
+    def switch(up, upstream, bus, acs, n):
+        """一个 PCIe Switch：上行口 + n 个下行口，返回各下行口的目录"""
+        pcie_port(root, upstream, up, readable=readable)
+        downs = ['0000:%s:%02x.0' % (bus, k) for k in range(n)]
+        for d in downs:
+            pcie_port(root, d, up + [upstream], acs=acs, readable=readable)
+        return [up + [upstream, d] for d in downs]
+
+    if scenario == 'pciesw-cascade':
+        pcie_port(root, '0000:10:01.0', ['pci0000:10'], acs=0x1d)
+        top = switch(['pci0000:10', '0000:10:01.0'], '0000:11:00.0', '12', 0x1d, 2)
+        return switch(top[0], '0000:13:00.0', '14', 0x01, 4) + switch(top[1], '0000:90:00.0', '91', 0x01, 4)
+    ups = []
+    for rb, sw, bus in (('15', '16', '17'), ('97', '98', '99')):
+        pcie_port(root, '0000:%s:01.0' % rb, ['pci0000:' + rb], acs=0x1d, readable=readable)
+        ups += switch(['pci0000:' + rb, '0000:%s:01.0' % rb], '0000:%s:00.0' % sw, bus, 0x1d if redir else 0x01, 4)
+    return ups
+
+
+def iommu_group(root, base, n, mode):
+    """把设备放进 IOMMU 组。mode：DMA / DMA-FQ（开着地址转换）、identity（直通）；None 表示旧内核，没有提供模式"""
+    grp = '%s/sys/kernel/iommu_groups/%d' % (root, n)
+    os.makedirs(grp, exist_ok=True)
+    if mode:
+        wr(grp + '/type', mode + '\n')
+    ln(base + '/iommu_group', os.path.relpath(os.path.realpath(grp), os.path.realpath(base)))
 
 
 def make_vpd(idstr, pn, sn):
@@ -234,6 +305,7 @@ sys.exit(1)
 
 
 def topo_text(n, link_label):
+    """link_label(i, k)：GPU i 与 GPU k 之间的连接方式"""
     gpu_numa = [0, 0, 0, 0, 1, 1, 1, 1]
     nics = [('mlx5_%d' % j, gpu_numa[j], j) for j in range(8)] + [('mlx5_8', 0, None), ('mlx5_9', 0, None)]
     aff = {0: '0-55,112-167', 1: '56-111,168-223'}
@@ -245,7 +317,7 @@ def topo_text(n, link_label):
         return 'PIX' if same else ('NODE' if numa_a == numa_b else 'SYS')
 
     for i in range(n):
-        row = ['GPU%d' % i] + [' X ' if i == k else link_label for k in range(n)]
+        row = ['GPU%d' % i] + [' X ' if i == k else link_label(i, k) for k in range(n)]
         row += [rel(gpu_numa[i], nn, pg == i) for _, nn, pg in nics]
         row += [aff[gpu_numa[i]], str(gpu_numa[i]), 'N/A']
         out.append('\t'.join(row))
@@ -308,9 +380,13 @@ def build(scenario, out):
     # ---------------- GPU / NVSwitch PCI 设备
     uuids = ['GPU-%08x-1111-2222-3333-%012x' % (0xa1b2c3d0 + i, 0x1000 + i) for i in range(8)]
     serials = ['16549220%05d' % (12340 + i) for i in range(8)]
-    for i, bdf in enumerate(GPU_BDFS):
-        pci_dev(root, bdf, 0x10de, hw['devid'], 0x030200, 0x10de, hw['subsys'], 0 if i < 4 else 1,
-                LINK[hw['gen']], 16, LINK[hw['gen']], 16, driver='nvidia' if driver else None)
+    iommu = {'pciesw-acs': 'DMA-FQ', 'pciesw-noroot': 'identity', 'pciesw-cascade': 'identity'}.get(scenario)
+    for i, (bdf, up) in enumerate(zip(GPU_BDFS, gpu_tree(root, scenario))):
+        base = pci_dev(root, bdf, 0x10de, hw['devid'], 0x030200, 0x10de, hw['subsys'],
+                       0 if (i < 4 or scenario == 'pciesw-cascade') else 1,
+                       LINK[hw['gen']], 16, LINK[hw['gen']], 16, driver='nvidia' if driver else None, up=up)
+        if iommu:
+            iommu_group(root, base, 40 + i, iommu)
         if driver:
             wr('%s/proc/driver/nvidia/gpus/%s/information' % (root, bdf),
                'Model: \t\t %s\nIRQ:   \t\t 0\nGPU UUID: \t %s\nVideo BIOS: \t 96.00.99.00.01\nBus Type: \t PCIe\n'
@@ -417,7 +493,15 @@ def build(scenario, out):
             xml.append(gpu_xml(i, bdf, smi_spec, uuids[i], serials[i], extra.get(i, {})))
         xml.append('</nvidia_smi_log>\n')
         wr(data + '/smi.xml', '\n'.join(xml))
-        wr(data + '/topo.txt', topo_text(8, 'NV%d' % smi_spec['links'] if smi_spec['links'] else 'NODE'))
+
+        def link_label(i, k):
+            if smi_spec['links']:
+                return 'NV%d' % smi_spec['links']
+            same = i // 4 == k // 4
+            if scenario.startswith('pciesw'):
+                return 'PIX' if same else ('PXB' if scenario == 'pciesw-cascade' else 'SYS')
+            return 'NODE' if same else 'SYS'
+        wr(data + '/topo.txt', topo_text(8, link_label))
         s_lines, e_lines = [], []
         for i in range(8):
             head = 'GPU %d: %s (UUID: %s)' % (i, smi_spec['name'], uuids[i])
@@ -439,7 +523,8 @@ def build(scenario, out):
             conf.append('|'.join([bdf, '0x%04x10de' % hw['devid'], '0x%04x10de' % hw['subsys'], hw['name'],
                                   str(hw['mem']), str(hw['cores']), str(hw['bus']), str(hw['maxw']),
                                   str(hw['maxsm']), str(hw['maxmem']), hw['cc'], str(hw['links']), str(active),
-                                  serials[i], uuids[i], ','.join(remote[:hw['links']])]))
+                                  serials[i], uuids[i], ','.join(remote[:hw['links']]),
+                                  '1' if scenario == 'pciesw-cns' else str(hw['p2p'])]))
         wr(out + '/nvml.conf', '\n'.join(conf) + '\n')
     dimm = []
     for k in range(32):

@@ -40,7 +40,7 @@ import unicodedata
 import xml.etree.ElementTree as ET
 from collections import Counter
 
-VERSION = '1.5.0'
+VERSION = '1.5.1'
 DEFAULT_EXPECT = 'h100-sxm'   # 默认核验 H100 SXM5，即国内常说的“NVLink 版”（HGX 机型）
 
 OK, INFO, WARN, FAIL = 0, 1, 2, 3
@@ -1403,9 +1403,9 @@ def collect_nvml(libname):
                 for cap in (0, 1):
                     v = c_int(0)
                     codes.append(v.value if f(ha, hb, c_int(cap), byref(v)) == 0 else None)
-                refused = [c for c in codes if c]
-                if refused or None not in codes:        # 读不到状态的不记录，不当成“不支持”
-                    res['p2p'][frozenset((a, b))] = refused[0] if refused else 0
+                st = p2p_status(codes)
+                if st is not None:
+                    res['p2p'][frozenset((a, b))] = st
         res['ok'] = True
     finally:
         f = fn('nvmlShutdown')
@@ -1678,8 +1678,8 @@ def assemble_gpus(ctx):
 
 ACS_REDIR = 0x04 | 0x08 | 0x20      # P2P Request Redirect、P2P Completion Redirect、P2P Egress Control，与内核 p2pdma.c 相同
 
-P2P_STATUS = {1: 'CNS，芯片组不支持', 2: 'GNS，GPU 不支持', 3: 'TNS，拓扑不支持', 4: '被驱动参数禁用', 5: 'NS，不支持',
-              6: 'U，状态未知'}
+# 驱动不允许 P2P 时的状态码。6（U，未知）和以后新增的状态码含义不明，不算“不允许”
+P2P_STATUS = {1: 'CNS，芯片组不支持', 2: 'GNS，GPU 不支持', 3: 'TNS，拓扑不支持', 4: 'DR，被驱动参数禁用', 5: 'NS，不支持'}
 
 _SAME_SW = '在同一个 PCIe Switch 下，'
 _NO_SW = '没有共同的 PCIe Switch，'
@@ -1695,10 +1695,20 @@ P2P_PATHS = (       # (代号, 级别, 是否经过 CPU, 说明)，报告按这�
     ('numa', INFO, '是', _NO_SW + '还要跨 NUMA 节点（双路机器上走两颗 CPU 之间的 UPI / xGMI）'),
     ('staged', INFO, '是', '不支持 P2P，' + _VIA_MEM),
     ('maybe', INFO, '不确定', _SAME_SW + '但读不到端口的 ACS 设置或 IOMMU 模式'),
+    ('unsure', INFO, '不确定', '有 NVLink 或 PCIe Switch 直连，但驱动没有说明允不允许 P2P'),
     ('vm', INFO, '不确定', '虚拟机里看到的 PCIe 拓扑是虚拟的'),
     ('unknown', INFO, '不确定', '没有读到互联拓扑'),
 )
 P2P_PCIE = ('switch', 'maybe', 'acs', 'iommu', 'cpu', 'numa')     # 走 PCIe 的路径
+
+
+def p2p_status(codes):
+    """把 NVML 报告的读、写两个 P2P 状态合成一个：都可用才是 0；有不可用的，返回它的状态码，含义明确的优先；
+    一个可用、另一个没读到时返回 None，不当成“不支持”"""
+    bad = [c for c in codes if c]
+    if bad:
+        return min(bad, key=lambda c: c not in P2P_STATUS)
+    return None if None in codes else 0
 
 
 def pci_chain(bdf):
@@ -1731,19 +1741,25 @@ def read_acs_ctrl(bdf):
 
 
 def iommu_type(bdf):
-    """GPU 的 IOMMU 模式：DMA / DMA-FQ = 开着地址转换，identity = 直通（不转换），'' = 没有启用 IOMMU；
-    启用了但读不到模式（旧内核没有提供）返回 '模式未知'"""
+    """GPU 的 IOMMU 模式：DMA / DMA-FQ = 开着地址转换，identity = 直通（不转换），'' = 没有启用 IOMMU，'读不到' = /sys 里查不到这张卡。
+    启用了但不知道是哪种，以“模式未知”开头：更早的内核没有这个文件；Linux 4.19～5.2 的 Intel 服务器不管开没开地址转换，都显示 unknown"""
     base = '/sys/bus/pci/devices/' + bdf
-    if exists(base) and not exists(base + '/iommu_group'):
+    if not exists(base):
+        return '读不到'
+    if not exists(base + '/iommu_group'):
         return ''
-    return read_text(base + '/iommu_group/type') or '模式未知'
+    mode = read_text(base + '/iommu_group/type')
+    if mode and (mode.startswith('DMA') or mode == 'identity'):
+        return mode
+    return '模式未知（%s）' % ('内核显示 ' + mode if mode else '内核没有提供')
 
 
 def p2p_blocked(a, b, st, nvlink, vm):
-    """两张 GPU 不能做 P2P 时返回 (路径代号, 原因)：本来就不支持的是 staged，本该支持的是 broken / refused。能做返回 None"""
+    """两张 GPU 不能做 P2P 时返回 (路径代号, 原因)：本来就不支持的是 staged，本该支持的是 broken / refused。
+    能做，或者不知道能不能做，返回 None"""
     if any((g['smi'] or {}).get('mig') == 'Enabled' for g in (a, b)):
         return 'staged', '开了 MIG 的 GPU 不能和其它 GPU 做 P2P，不是故障'
-    if not st:
+    if st not in P2P_STATUS:
         return None
     if nvlink:
         return 'broken', '有 NVLink 就应该支持 P2P，请检查 NVLink 链路和 Fabric Manager'
@@ -1755,8 +1771,13 @@ def p2p_blocked(a, b, st, nvlink, vm):
         return 'staged', '型号不同的 GPU 之间一般不支持 P2P，不是故障'
     if st == 2:
         return 'staged', '驱动认为这个型号不支持 P2P'
+    if st == 3:         # 开源驱动 p2p_caps.c 只在这种情况下返回 TNS
+        return 'staged', 'Xeon E5/E7 v4 及更早的平台不支持跨 CPU 的 PCIe P2P，由硬件设计决定，不是故障'
     if not a['db']:
         return 'staged', '型号库里没有这张卡，不知道它本来支不支持 P2P'
+    if st == 4:
+        return 'refused', ('驱动参数 ForceP2P 关掉了 P2P。不是有意关的话，请检查 /etc/modprobe.d 里 nvidia 模块的 '
+                           'NVreg_RegistryDwords 参数')
     return 'refused', ('数据中心卡和专业卡一般支持 PCIe P2P，可能是当前驱动不认可这台机器的 CPU 或 PCIe Switch，'
                        '请向服务器厂商确认适用的驱动版本和 BIOS 设置')
 
@@ -1770,7 +1791,7 @@ def p2p_paths(ctx):
     chain = dict((g['idx'], pci_chain(g['bdf'])) for g in gpus)
     iommu = dict((g['idx'], iommu_type(g['bdf'])) for g in gpus)
     paths, refused, acs = {}, {}, {}        # refused：GPU 对 → (驱动状态, 原因)；acs：端口 → ACS 控制寄存器，用到才读
-    lost, unread, driver_ok = [], set(), True       # NVLink 不通、退回 PCIe 的 GPU 对；读不到的设置；驱动是否答复了每一对
+    lost, unread, driver_ok = [], [], True      # NVLink 不通、退回 PCIe 的 GPU 对；读不到 ACS 设置的 GPU 对；驱动是否答复了每一对
 
     def pcie_path(a, b, rel):
         ca, cb = chain[a['idx']], chain[b['idx']]
@@ -1782,9 +1803,9 @@ def p2p_paths(ctx):
                     acs[x] = read_acs_ctrl(x)
             if any((acs[x] or 0) & ACS_REDIR for x in ports):
                 return 'acs'
-            lack = ['Switch 端口的 ACS 设置'] if any(acs[x] is None for x in ports) else []
+            no_acs = any(acs[x] is None for x in ports)
         elif rel in ('PIX', 'PXB') and not (ca and cb):     # /sys 里查不到设备树时，退回用 nvidia-smi topo -m 的结果
-            lack = ['Switch 端口的 ACS 设置']
+            no_acs = True
         elif ca and cb or rel in ('PHB', 'NODE', 'SYS', 'SOC'):
             na, nb = [(g['pci'] or {}).get('numa') for g in (a, b)]
             far = na != nb and None not in (na, nb) and min(na, nb) >= 0
@@ -1794,9 +1815,9 @@ def p2p_paths(ctx):
         modes = [iommu[g['idx']] for g in (a, b)]
         if any(x.startswith('DMA') for x in modes):
             return 'iommu'
-        lack += ['IOMMU 模式'] if '模式未知' in modes else []
-        unread.update(lack)
-        return 'maybe' if lack else 'switch'
+        if no_acs:
+            unread.append((a['idx'], b['idx']))
+        return 'maybe' if no_acs or any(x not in ('', 'identity') for x in modes) else 'switch'
 
     for k, a in enumerate(gpus):
         for b in gpus[k + 1:]:
@@ -1811,18 +1832,20 @@ def p2p_paths(ctx):
             no = p2p_blocked(a, b, st, nvlink or want, vm)
             if no:
                 paths[pair] = no[0]
-                refused[pair] = (P2P_STATUS.get(st, '状态码 %d' % st) if st else '', no[1])
+                refused[pair] = (P2P_STATUS.get(st, ''), no[1])
             elif nvlink:
                 paths[pair] = 'nvlink'
-            elif not rel and any(g['nvl']['active'] if g['nvl'] else (g['db'] or {}).get('links') for g in (a, b)):
-                paths[pair] = 'unknown'     # 型号有 NVLink，但没读到互联矩阵，不知道这两张卡之间通不通
+            elif not rel and any(g['nvl']['active'] if g['nvl'] else (g['db'] or {}).get('form') != 'PCIe' for g in (a, b)):
+                paths[pair] = 'unknown'     # 没读到互联矩阵，而这种卡有 NVLink（或不知道有没有），不知道两张卡之间通不通
             else:
                 paths[pair] = 'vm' if vm else pcie_path(a, b, rel)
                 if want and paths[pair] in ('cpu', 'numa'):
                     lost.append(pair)
+            if st and not no and paths[pair] in ('nvlink', 'switch'):
+                paths[pair] = 'unsure'      # 有直连的路，但驱动报告的状态含义不明，不知道允不允许走
     return dict(paths=paths, refused=refused, lost=lost, acs_ports=sorted(x for x in acs if (acs[x] or 0) & ACS_REDIR),
                 iommu=sorted(set(iommu[i] for p in paths if paths[p] in P2P_PCIE for i in p)),
-                unread=sorted(unread), driver_ok=driver_ok)
+                unread=unread, driver_ok=driver_ok)
 
 
 def p2p_pairs(p2p, *names):
@@ -2204,6 +2227,9 @@ def evaluate_p2p(ctx):
         F(WARN, 'IOMMU 开着地址转换（%s）：GPU 之间的 PCIe P2P 会被送到 CPU 转换地址，还可能卡死或悄悄写坏显存数据。'
           'NVIDIA 要求裸机 Linux 关闭 IOMMU（BIOS 里的 VT-d / AMD-Vi）；必须开着时，至少加内核参数 iommu=pt 改成直通模式'
           % '、'.join(modes))
+    if any(x.startswith('模式未知') for x in p2p['iommu']):
+        F(INFO, 'IOMMU 已启用，但内核没有报告它的模式，不能确定有没有开地址转换。开着的话，GPU 之间的 PCIe P2P 会被送到 CPU，'
+          '还可能悄悄写坏显存数据。内核启动参数里有 iommu=pt 就是直通，不转换地址；没有的话，裸机上请按 NVIDIA 的要求关闭 IOMMU')
     for level, names in ((WARN, ('broken', 'refused')), (INFO, ('staged',))):
         group = {}                      # 驱动状态和原因都相同的合并成一条
         for x in p2p_pairs(p2p, *names):
@@ -2219,15 +2245,17 @@ def evaluate_p2p(ctx):
         F(INFO, '{G}的 P2P 要经过 CPU：它们没有共同的 PCIe Switch（共 %d 对%s）。这由服务器的硬件设计决定，不是故障'
           % (len(host), '' if not far else '，都要跨 NUMA 节点' if len(far) == len(host) else
              '，其中 %d 对还要跨 NUMA 节点' % len(far)), host)
-    maybe = p2p_pairs(p2p, 'maybe')
-    if maybe:
-        F(INFO, '{G}在同一个 PCIe Switch 下，但读不到 %s（%s），不能确定 P2P 会不会被绕到 CPU'
-          % ('、'.join(p2p['unread']), '容器或内核限制' if G.is_root else '需要 root 权限'), maybe)
+    if p2p['unread']:
+        F(INFO, '{G}在同一个 PCIe Switch 下，但读不到 Switch 端口的 ACS 设置（%s），不能确定 P2P 会不会被绕到 CPU'
+          % ('容器或内核限制' if G.is_root else '需要 root 权限'), p2p['unread'])
+    unsure = p2p_pairs(p2p, 'unsure')
+    if unsure:
+        F(INFO, '驱动没有说明 {G}能不能做 P2P（状态未知），不能确定是否经过 CPU', unsure)
     if p2p_pairs(p2p, 'vm'):
         F(INFO, '虚拟机里看到的 PCIe 拓扑是虚拟的，不能确定 GPU 之间的 P2P 是否经过 CPU，请到宿主机上检查')
     unknown = p2p_pairs(p2p, 'unknown')
     if unknown:
-        F(INFO, '没有读到{G}的互联拓扑，不能确定 P2P 是否经过 CPU', unknown)
+        F(INFO, '没有读到 {G}的互联拓扑，不能确定 P2P 是否经过 CPU', unknown)
 
 
 def evaluate(ctx, args):

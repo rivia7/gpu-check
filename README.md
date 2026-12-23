@@ -42,7 +42,7 @@ curl -fsSL https://raw.githubusercontent.com/rivia7/gpu-check/main/run.sh | sudo
 要固定版本、不受仓库后续更新影响，就直接运行打了标签的版本：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/rivia7/gpu-check/v1.5.0/gpu_check.py | sudo python3 -
+curl -fsSL https://raw.githubusercontent.com/rivia7/gpu-check/v1.5.1/gpu_check.py | sudo python3 -
 ```
 
 ### 服务器访问不了 GitHub 时
@@ -227,14 +227,16 @@ P2P 指一张 GPU 直接读写另一张的显存。绕到 CPU 时，带宽会下
 | NVLink 不通，退回到 PCIe | 是 | 警告 |
 | 驱动不允许 P2P，而这种卡本该支持（同型号的数据中心卡、专业卡） | 是 | 警告 |
 | 没有共同的 PCIe Switch | 是 | 提示：由服务器的硬件设计决定，不是故障 |
-| 本来就不支持 P2P：消费级显卡、开了 MIG、型号不同、虚拟机没有配置 P2P | 是 | 提示 |
-| 读不到 ACS 设置（非 root 或容器里），或者虚拟机里看到的拓扑是虚拟的 | 不确定 | 提示 |
+| 本来就不支持 P2P：消费级显卡、开了 MIG、型号不同、虚拟机没有配置 P2P、老款双路 Intel 服务器（Xeon E5/E7 v4 及更早）上跨 CPU 的两张卡 | 是 | 提示 |
+| 读不到 ACS 设置（非 root 或容器里）；IOMMU 已启用，但内核没有报告模式；驱动报告的 P2P 状态未知；带 NVLink 的机器读不到互联矩阵；虚拟机里看到的拓扑是虚拟的 | 不确定 | 提示 |
+
+Linux 4.19～5.2 在 Intel 服务器上启用 IOMMU（VT-d）后，不管有没有开地址转换，都把模式显示成 `unknown`。这时请看内核启动参数：有 `iommu=pt` 是直通，没有的话一般就是开着地址转换。
 
 开着 ACS 重定向时，报告会列出具体端口和关闭方法：在 BIOS 里关闭，或者加内核启动参数 `pci=disable_acs_redir=…`；也可以用 `setpci` 临时关闭，重启后失效。要把设备直通给虚拟机的机器靠 ACS 做隔离，不要关。脚本只给出方法，不会改任何设置。
 
 NCCL 默认只在 NVLink 或 PCIe Switch 直连时使用 P2P，对要经过 CPU 的 GPU 对不用 P2P（AMD CPU 且不超过 2 张 GPU 时除外），可以用 `NCCL_P2P_LEVEL` 调整。
 
-判断依据：CUDA 编程指南的 [Host IOMMU Hardware, PCI Access Control Services, and VMs](https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/multi-gpu-systems.html)、NCCL 的 [GPU troubleshooting](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/gpu_troubleshooting.html) 和 [paths.cc](https://github.com/NVIDIA/nccl/blob/master/src/graph/paths.cc)、[MIG 用户指南](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/latest/deployment-considerations.html)、Linux 内核的 [p2pdma.c](https://github.com/torvalds/linux/blob/master/drivers/pci/p2pdma.c)（要检查哪些端口、看哪几个 ACS 位，与它一致）和[启动参数文档](https://docs.kernel.org/admin-guide/kernel-parameters.html)。
+判断依据：CUDA 编程指南的 [Host IOMMU Hardware, PCI Access Control Services, and VMs](https://docs.nvidia.com/cuda/cuda-programming-guide/03-advanced/multi-gpu-systems.html)、NCCL 的 [GPU troubleshooting](https://docs.nvidia.com/deeplearning/nccl/user-guide/docs/troubleshooting/gpu_troubleshooting.html) 和 [paths.cc](https://github.com/NVIDIA/nccl/blob/master/src/graph/paths.cc)、[MIG 用户指南](https://docs.nvidia.com/datacenter/tesla/mig-user-guide/latest/deployment-considerations.html)、NVIDIA 开源驱动的 [p2p_caps.c](https://github.com/NVIDIA/open-gpu-kernel-modules/blob/main/src/nvidia/src/kernel/platform/p2p/p2p_caps.c)（什么情况返回哪种 P2P 状态）、Linux 内核的 [p2pdma.c](https://github.com/torvalds/linux/blob/master/drivers/pci/p2pdma.c)（要检查哪些端口、看哪几个 ACS 位，与它一致）、[iommu.c](https://github.com/torvalds/linux/blob/master/drivers/iommu/iommu.c)（IOMMU 模式）和[启动参数文档](https://docs.kernel.org/admin-guide/kernel-parameters.html)。
 
 ## 局限
 
@@ -242,7 +244,7 @@ NCCL 默认只在 NVLink 或 PCIe Switch 直连时使用 P2P，对要经过 CPU 
 - **不做算力实测**：要确认实际算力，需要在维护窗口对空闲 GPU 单独压测（比如跑 BF16 GEMM：H100 SXM5 稠密 BF16 理论约 989 TFLOPS，H20 约 148 TFLOPS）。这会占用 GPU，所以脚本有意不做。
 - H20 系列等特供型号没有官方公开的完整规格，判定以设备 ID 为主，规格只作辅助参考。型号库只写入有可靠来源的规格（见「型号库的来源与核实」），非关键项有偏差时只告警。
 - **P2P 路径是按配置推断的，没有实测带宽**：要确认实际速度，需要在维护窗口用 `nvbandwidth` 等工具测。
-- H100 的检测和所有型号的 P2P 路径判断，目前都只在模拟环境里测试过（见下节），还没在真实机器上跑过；RTX 4090、RTX PRO 6000D 的其它检测，测试场景取自真实机器的报告。首次使用建议先在一台确定是正品的机器上跑一遍，作为基线对照。
+- H100 的检测目前只在模拟环境里测试过（见下节），还没在真实机器上跑过；RTX 4090、RTX PRO 6000D 的检测，测试场景取自真实机器的报告。P2P 路径判断只在一台真实机器（双路 AMD EPYC、16 张 RTX PRO 6000D）上核对过，NVLink、MIG、虚拟机和 Intel 平台的情况都只在模拟环境里测试过。首次使用建议先在一台确定是正品的机器上跑一遍，作为基线对照。
 
 ## 自建中转
 
@@ -277,7 +279,7 @@ curl http://127.0.0.1:8080/gpu/   # 使用说明、可用版本、最近同步�
 ```bash
 curl -fsSL http://<中转站>:8080/gpu/run.sh | sudo bash                   # 最新版（main）
 curl -fsSL http://<中转站>:8080/gpu/run.sh | sudo bash -s -- --expect any # 带参数
-curl -fsSL http://<中转站>:8080/gpu/v1.5.0/run.sh | sudo bash            # 指定版本
+curl -fsSL http://<中转站>:8080/gpu/v1.5.1/run.sh | sudo bash            # 指定版本
 ```
 
 中转站走 HTTP 明文。链路不可信时，可以拿 `<版本>/SHA256SUMS` 里 `gpu_check.py` 的哈希与 GitHub 上的文件比对。
@@ -321,4 +323,4 @@ PYTHON=python3.9 bash tests/run_tests.sh     # 指定解释器
 | `pciesw-noroot` | 开着 ACS 重定向，但没有权限读 → 通过，P2P 标为「不确定」（不误报「不经过 CPU」） |
 | `pciesw-cns` | 同 `pciesw`，但驱动不允许 P2P（状态 CNS）→ 通过，有告警 |
 
-此外还有 6 项测试：`tests/test_keys.py` 检查型号名称规则，驱动的官方名称、`--expect` 的各种写法都要识别成正确的型号，型号库每条记录都要自洽；`tests/test_p2p.py` 检查上面的场景没有覆盖的 P2P 情况，如虚拟机、MIG、型号混插、NVLink 不通、旧内核；另外 4 项覆盖 `run.sh`：模拟 `curl … | bash` 正常执行；改名前的环境变量名 `H100_CHECK_URL` 仍然有效；下载不完整时拒绝执行；误把 `gpu_check.py` 直接管道给 bash 时给出正确用法提示。
+此外还有 6 项测试：`tests/test_keys.py` 检查型号名称规则，驱动的官方名称、`--expect` 的各种写法都要识别成正确的型号，型号库每条记录都要自洽；`tests/test_p2p.py` 检查上面的场景没有覆盖的 P2P 情况，如虚拟机、MIG、型号混插、NVLink 不通、旧内核、驱动状态未知；另外 4 项覆盖 `run.sh`：模拟 `curl … | bash` 正常执行；改名前的环境变量名 `H100_CHECK_URL` 仍然有效；下载不完整时拒绝执行；误把 `gpu_check.py` 直接管道给 bash 时给出正确用法提示。

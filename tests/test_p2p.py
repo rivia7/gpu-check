@@ -3,7 +3,9 @@
 GPU 之间 P2P 路径判定的单元测试（离线），覆盖 make_fixture.py 的场景没有涉及的情况：
   - 把 GPU 对压缩成文字；
   - ACS 控制寄存器：没有这项功能、读不到、硬件返回坏数据；
-  - 虚拟机、MIG、型号混插、消费级显卡、NVLink 不通、旧内核、读不到 PCIe 设备树时的路径和告警级别。
+  - 驱动对读、写分别报告的 P2P 状态怎么合并；
+  - 虚拟机、MIG、型号混插、消费级显卡、NVLink 不通、旧内核、老款双路 Intel 服务器、驱动状态未知、读不到 PCIe 设备树或互联矩阵时的
+    路径和告警级别。
 """
 import importlib.util
 import os
@@ -22,7 +24,7 @@ def load(name, path):
 
 
 hc, fx = load('gpu_check', '../gpu_check.py'), load('make_fixture', 'make_fixture.py')
-bad, total = [], [0, 0, 0]
+bad, total = [], [0, 0, 0, 0]
 
 
 def check(kind, what, got, want):
@@ -68,18 +70,27 @@ with tempfile.TemporaryDirectory() as root:
         check(1, 'ACS：' + name, hc.read_acs_ctrl('0000:01:00.0'), want)
 
 
+# ---- 读、写两个 P2P 状态合成一个：0 可用，1～5 不可用，6 未知，None 没读到
+for codes, want in (([0, 0], 0), ([0, 1], 1), ([1, 3], 1), ([6, 1], 1), ([1, 6], 1), ([0, 6], 6), ([None, 5], 5),
+                    ([None, 0], None), ([None, None], None)):
+    check(2, 'P2P 状态 %r' % codes, hc.p2p_status(codes), want)
+
+
 # ---- 路径和告警级别：两张 GPU，默认是裸机上的两张 H100 PCIe
 OK, INFO, WARN = [], ['提示'], ['警告']
 NOACS = (0x01, 0x01)        # 只开了 Source Validation，不影响 P2P
+REDIR = (0x1d, 0x1d)        # 开着 ACS 重定向
 SXM, PRO, GF = {'devid': 0x2330}, {'devid': 0x2230}, {'devid': 0x2684}      # H100 SXM5、RTX A6000、RTX 4090
+V100 = {'devid': 0x1db1}    # V100 SXM2：DGX-1 里只有部分 GPU 之间有 NVLink 直连
 MIG = {'smi': {'mig': 'Enabled'}}
 NVSW = {'vendor': 0x10de, 'device': 0x22a3, 'cls': 0x068000}
 DOWN = {'devid': 0x2330, 'nvl': dict(total=18, active=0, inactive=list(range(18)), speeds=[], errors=None)}
 
 
-def judge(label, st, a, b, virt='none', nvsw=False, acs=None, iommu=''):
-    """label：nvidia-smi topo -m 里的连接方式；st：NVML 的 P2P 状态；acs：两张卡在同一个 PCIe Switch 下，值是两个下行口的 ACS 设置
-    （不给就当作读不到 PCIe 设备树）；iommu：IOMMU 模式，'' 表示没有启用"""
+def judge(label, st, a, b, virt='none', nvsw=False, acs=None, iommu='', split=False):
+    """label：nvidia-smi topo -m 里的连接方式；st：NVML 的 P2P 状态；acs：两张卡在同一个 PCIe Switch 下，值是两个下行口的 ACS 设置；
+    split：两张卡各接一个根端口，没有共同的 PCIe Switch（acs 和 split 都不给，就当作读不到 PCIe 设备树）；
+    iommu：IOMMU 模式，'' 表示没有启用"""
     with tempfile.TemporaryDirectory() as root:
         hc.G.sysroot, hc.G.is_root, hc.Findings.items = root, True, []
         gpus, up = [], ['pci0000:10', '0000:10:01.0', '0000:11:00.0']
@@ -97,6 +108,10 @@ def judge(label, st, a, b, virt='none', nvsw=False, acs=None, iommu=''):
                 base = fx.pci_dev(root, g['bdf'], 0x10de, g['devid'], 0x030200, 0x10de, 0, 0, '', 16, '', 16, up=up + [port])
                 if iommu != '':
                     fx.iommu_group(root, base, i, iommu)
+            elif split:
+                own = ['pci0000:%d0' % (4 + i), '0000:%d0:01.0' % (4 + i)]
+                fx.pcie_port(root, own[1], own[:1])
+                fx.pci_dev(root, g['bdf'], 0x10de, g['devid'], 0x030200, 0x10de, 0, 0, '', 16, '', 16, up=own)
         ctx = dict(gpus=gpus, sys={'virt': virt}, pci={'0000:05:00.0': NVSW} if nvsw else {},
                    topo={'rows': {'GPU0': {'GPU1': label}} if label else {}},
                    nvml={'p2p': {} if st is None else {frozenset(g['bdf'] for g in gpus): st}})
@@ -109,16 +124,21 @@ for name, args, kw, want in (
         ('PCIe Switch 直连', ('PIX', 0, {}, {}), dict(acs=NOACS), ('switch', OK)),
         ('NVML 没有答复', ('PIX', None, {}, {}), dict(acs=NOACS), ('switch', OK)),
         ('IOMMU 直通', ('PIX', 0, {}, {}), dict(acs=NOACS, iommu='identity'), ('switch', OK)),
-        ('IOMMU 直通，但 ACS 重定向还开着', ('PIX', 0, {}, {}), dict(acs=(0x1d, 0x1d), iommu='identity'), ('acs', WARN)),
+        ('IOMMU 直通，但 ACS 重定向还开着', ('PIX', 0, {}, {}), dict(acs=REDIR, iommu='identity'), ('acs', WARN)),
         ('只有对端的端口开着 ACS 重定向', ('PIX', 0, {}, {}), dict(acs=(0x01, 0x1d)), ('acs', WARN)),
         ('只开了 P2P Egress Control', ('PIX', 0, {}, {}), dict(acs=(0x20, 0x01)), ('acs', WARN)),
         ('IOMMU 地址转换', ('PIX', 0, {}, {}), dict(acs=NOACS, iommu='DMA'), ('iommu', WARN)),
         ('旧内核读不到 IOMMU 模式', ('PIX', 0, {}, {}), dict(acs=NOACS, iommu=None), ('maybe', INFO)),
+        ('Linux 4.19～5.2 的 Intel 服务器', ('PIX', 0, {}, {}), dict(acs=NOACS, iommu='unknown'), ('maybe', INFO)),
+        ('同上，ACS 重定向也开着', ('PIX', 0, {}, {}), dict(acs=REDIR, iommu='unknown'), ('acs', WARN + INFO)),
+        ('IOMMU 模式是没见过的值', ('PIX', 0, {}, {}), dict(acs=NOACS, iommu='blocked'), ('maybe', INFO)),
         ('读不到 PCIe 设备树，PIX', ('PIX', 0, {}, {}), {}, ('maybe', INFO)),
         ('读不到 PCIe 设备树，NODE', ('NODE', 0, {}, {}), {}, ('cpu', INFO)),
         ('读不到 PCIe 设备树，SYS', ('SYS', 0, {}, {}), {}, ('numa', INFO)),
         ('什么都读不到', ('', None, {}, {}), {}, ('unknown', INFO)),
         ('有 NVLink，读不到互联矩阵', ('', 0, SXM, SXM), dict(acs=NOACS), ('unknown', INFO)),
+        ('读不到互联矩阵，但 NVLink 链路确实全断了', ('', 0, DOWN, DOWN), dict(nvsw=True, split=True), ('cpu', WARN)),
+        ('PCIe 卡读不到互联矩阵，按 PCIe 设备树判断', ('', 0, {}, {}), dict(acs=REDIR), ('acs', WARN)),
         ('NVLink', ('NV18', 0, SXM, SXM), dict(nvsw=True), ('nvlink', OK)),
         ('有 NVLink 但驱动不允许 P2P', ('NV18', 5, SXM, SXM), dict(nvsw=True), ('broken', WARN)),
         ('NVLink 不通，退回 PCIe', ('SYS', 0, SXM, SXM), dict(nvsw=True), ('numa', WARN)),
@@ -130,14 +150,34 @@ for name, args, kw, want in (
         ('虚拟机，驱动不允许 P2P', ('PHB', 1, {}, {}), dict(virt='kvm'), ('staged', INFO)),
         ('虚拟机，没有分配 NVLink', ('PHB', 5, DOWN, DOWN), dict(virt='kvm'), ('staged', INFO)),
         ('MIG', ('NV18', 0, dict(SXM, **MIG), SXM), dict(nvsw=True), ('staged', INFO)),
+        ('驱动状态未知，同一个 PCIe Switch', ('PIX', 6, {}, {}), dict(acs=NOACS), ('unsure', INFO)),
+        ('驱动状态未知，NVLink', ('NV18', 6, SXM, SXM), dict(nvsw=True), ('unsure', INFO)),
+        ('驱动状态未知，但不管怎样都要经过 CPU', ('SYS', 6, {}, {}), {}, ('numa', INFO)),
+        ('驱动状态未知，ACS 重定向照样告警', ('PIX', 6, {}, {}), dict(acs=REDIR), ('acs', WARN)),
+        ('驱动以后新增的状态码', ('PIX', 7, {}, {}), dict(acs=NOACS), ('unsure', INFO)),
+        ('老款双路 Intel 服务器，跨 CPU', ('SYS', 3, {}, {}), {}, ('staged', INFO)),
+        ('DGX-1，跨 CPU 又没有 NVLink 直连', ('SYS', 3, V100, V100), {}, ('staged', INFO)),
         ('数据中心卡，驱动不允许 P2P', ('PIX', 1, {}, {}), {}, ('refused', WARN)),
         ('专业卡，驱动不允许 P2P', ('PIX', 4, PRO, PRO), {}, ('refused', WARN)),
         ('GPU 不支持', ('PIX', 2, PRO, PRO), {}, ('staged', INFO)),
         ('型号不同', ('PIX', 1, {}, PRO), {}, ('staged', INFO)),
         ('消费级显卡', ('PIX', 1, GF, GF), {}, ('staged', INFO))):
-    check(2, name, judge(*args, **kw), want)
+    check(3, name, judge(*args, **kw), want)
+
+# 原因要写对：不同的状态码不能都说成“驱动不认可这台机器的 CPU 或 PCIe Switch”
+for st, want, no in ((1, '请向服务器厂商确认', 'ForceP2P'), (3, '由硬件设计决定，不是故障', '服务器厂商'), (4, '驱动参数 ForceP2P 关掉了 P2P', '服务器厂商')):
+    judge('PIX', st, {}, {})
+    msg = hc.Findings.items[0][2]
+    check(3, '状态 %d 的原因（%s）' % (st, msg), (want in msg, no in msg), (True, False))
+
+# NVLink 链路状态和互联矩阵都读不到：只要不是 PCIe 卡，就不能说 NVLink 断了，也不能说“由硬件设计决定”
+for devid, d in sorted(hc.GPU_DB.items()):
+    if d['form'] != 'PCIe':
+        for nvsw in (True, False):
+            check(3, '%s 读不到 NVLink 信息' % d['sku'], judge('', 0, {'devid': devid}, {'devid': devid}, nvsw=nvsw, split=True),
+                  ('unknown', INFO))
 
 for line in bad:
     print(line)
-print('%d 种 GPU 对写法、%d 种 ACS 寄存器内容、%d 种路径%s' % (tuple(total) + ('，%d 处问题' % len(bad) if bad else ' 全部通过',)))
+print('%d 种 GPU 对写法、%d 种 ACS 寄存器内容、%d 种驱动状态组合、%d 种路径%s' % (tuple(total) + ('，%d 处问题' % len(bad) if bad else ' 全部通过',)))
 sys.exit(1 if bad else 0)
